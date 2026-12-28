@@ -1,0 +1,43 @@
+[package]
+name = "opendns"
+version = "0.1.0"
+edition = "2021"
+description = "A fast Rust DNS server with optimistic caching, GeoSite split routing, dnsmasq-style config, and embedded React WebUI"
+license = "MIT"
+
+[lib]
+name = "opendns"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opendns"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+hickory-proto = "0.24"
+axum = "0.7"
+tower-http = { version = "0.5", features = ["cors"] }
+rust-embed = "8"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+prost = "0.13"
+dashmap = "6"
+arc-swap = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+regex = "1"
+aho-corasick = "1"
+socket2 = "0.5"
+anyhow = "1"
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

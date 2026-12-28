@@ -1,0 +1,7 @@
+# 示例拦截规则（支持 hosts 格式、纯域名、AdGuard ||domain^ 以及 @@||allow^ 白名单）
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+0.0.0.0 ads.example.com
+0.0.0.0 tracker.example.com
+@@||safe.ads.example.com^

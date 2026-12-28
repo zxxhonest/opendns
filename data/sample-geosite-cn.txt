@@ -1,0 +1,23 @@
+# 示例 GeoSite CN 规则（支持 domain: / full: / keyword: / regexp: 前缀）
+domain:cn
+domain:baidu.com
+domain:qq.com
+domain:weixin.qq.com
+domain:taobao.com
+domain:tmall.com
+domain:jd.com
+domain:bilibili.com
+domain:hdslb.com
+domain:163.com
+domain:126.net
+domain:aliyuncs.com
+domain:aliyun.com
+domain:zhihu.com
+domain:douyin.com
+domain:bytedance.com
+domain:mi.com
+domain:xiaomi.com
+domain:huawei.com
+domain:apple.com.cn
+domain:icloud.com.cn
+keyword:alicdn
