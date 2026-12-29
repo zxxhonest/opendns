@@ -140,12 +140,15 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
     (status, body)
 }
 
-async fn http_post_json(addr: SocketAddr, path: &str, json_body: &str) -> (u16, String) {
+async fn http_request(addr: SocketAddr, method: &str, path: &str, json_body: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
-        json_body.len()
-    );
+    let req = match json_body {
+        Some(body) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    };
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = String::new();
     stream.read_to_string(&mut buf).await.unwrap();
@@ -157,6 +160,10 @@ async fn http_post_json(addr: SocketAddr, path: &str, json_body: &str) -> (u16, 
         .unwrap_or(0);
     let body = buf.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
     (status, body)
+}
+
+async fn http_post_json(addr: SocketAddr, path: &str, json_body: &str) -> (u16, String) {
+    http_request(addr, "POST", path, Some(json_body)).await
 }
 
 #[tokio::test]
@@ -353,6 +360,57 @@ webui-listen=127.0.0.1:0
             .await;
     assert_eq!(st_test, 200);
     assert!(body_test.contains("group:cn"));
+
+    let (st_dhcp, body_dhcp) = http_get(web_addr, "/api/dhcp/status").await;
+    assert_eq!(st_dhcp, 200);
+    assert!(body_dhcp.contains("v4_pools"));
+    assert!(body_dhcp.contains("v6_prefixes"));
+
+    let (st_ra, body_ra) = http_post_json(web_addr, "/api/dhcp/ra/announce", "{}").await;
+    assert_eq!(st_ra, 200);
+    assert!(body_ra.contains("\"ok\":true"));
+
+    // Interactive DHCP settings update (use unprivileged test ports so bind never conflicts)
+    let dhcp_settings = r#"{
+        "v4_enabled": false,
+        "v6_enabled": false,
+        "enable_ra": false,
+        "domain": "lan",
+        "authoritative": true,
+        "interface": null,
+        "server_ip": "192.168.50.1",
+        "mtu": 1500,
+        "routers": ["192.168.50.1"],
+        "dns_v4": ["192.168.50.1"],
+        "dns_v6": ["fd00:50::1"],
+        "domain_search_v6": ["lan"],
+        "ra_interval_secs": 300,
+        "ra_router_lifetime_secs": 1800,
+        "ra_preference": "high",
+        "v4_pools": [{"start": "192.168.50.100", "end": "192.168.50.200", "netmask": "255.255.255.0", "lease_secs": 43200}],
+        "v6_prefixes": [{"start": "fd00:50::", "end": null, "prefix_len": 64, "mode": "slaac", "ra_names": true, "lease_secs": 43200}]
+    }"#;
+    let (st_set, body_set) = http_request(web_addr, "PUT", "/api/dhcp/settings", Some(dhcp_settings)).await;
+    assert_eq!(st_set, 200, "PUT /api/dhcp/settings failed: {body_set}");
+    let set_json: serde_json::Value = serde_json::from_str(&body_set).unwrap();
+    assert_eq!(set_json["status"]["v4_switch_on"], false);
+    assert_eq!(set_json["status"]["authoritative"], true);
+    assert_eq!(set_json["status"]["v4_pools"].as_array().map(|a| a.len()), Some(1));
+
+    // Add static binding & verify immediate DNS A + AAAA resolution
+    let static_body = r#"{"mac":"aa:bb:cc:dd:ee:11","hostname":"tv","ipv4":"192.168.50.25","ipv6":"fd00:50::25","lease_secs":3600}"#;
+    let (st_add, body_add) = http_post_json(web_addr, "/api/dhcp/static-host", static_body).await;
+    assert_eq!(st_add, 200, "POST /api/dhcp/static-host failed: {body_add}");
+    let (tv_a, _) = send_udp_query(dns_addr, "tv.lan", RecordType::A).await;
+    assert_eq!(first_ipv4(&tv_a), Some(Ipv4Addr::new(192, 168, 50, 25)));
+    let (tv_aaaa, _) = send_udp_query(dns_addr, "tv.lan", RecordType::AAAA).await;
+    assert!(!tv_aaaa.answers().is_empty());
+
+    // Delete static binding
+    let (st_del, body_del) = http_request(web_addr, "DELETE", "/api/dhcp/static-host?index=0", None).await;
+    assert_eq!(st_del, 200, "DELETE /api/dhcp/static-host failed: {body_del}");
+    let del_json: serde_json::Value = serde_json::from_str(&body_del).unwrap();
+    assert_eq!(del_json["status"]["static_hosts"].as_array().map(|a| a.len()), Some(0));
 
     let (st_val, body_val) =
         http_post_json(web_addr, "/api/config/validate", r#"{"content":"port=53\nserver=1.1.1.1\n"}"#)

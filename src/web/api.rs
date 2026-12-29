@@ -32,6 +32,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/config/validate", post(post_config_validate))
         .route("/config/reload", post(post_config_reload))
         .route("/dhcp/status", get(get_dhcp_status))
+        .route("/dhcp/settings", axum::routing::put(put_dhcp_settings))
+        .route("/dhcp/static-host", post(post_dhcp_static_host).delete(delete_dhcp_static_host))
+        .route("/dhcp/lease", delete(delete_dhcp_lease))
+        .route("/dhcp/ra/announce", post(post_dhcp_ra_announce))
         .with_state(state)
 }
 
@@ -402,14 +406,17 @@ async fn put_config(
 
     let _guard = state.reload_lock.lock().await;
     match state.apply_config(cfg) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "message": "配置已保存并热重载成功",
-                "warnings": warnings
-            })),
-        ),
+        Ok(()) => {
+            crate::dhcp::DhcpService::restart_services(state.clone()).await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "message": "配置已保存并热重载成功",
+                    "warnings": warnings
+                })),
+            )
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -423,14 +430,17 @@ async fn put_config(
 
 async fn post_config_reload(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.reload_from_disk().await {
-        Ok(warnings) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "message": "配置已从磁盘重新加载",
-                "warnings": warnings
-            })),
-        ),
+        Ok(warnings) => {
+            crate::dhcp::DhcpService::restart_services(state.clone()).await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "message": "配置已从磁盘重新加载",
+                    "warnings": warnings
+                })),
+            )
+        }
         Err(errors) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -444,5 +454,488 @@ async fn post_config_reload(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 async fn get_dhcp_status(State(state): State<Arc<AppState>>) -> Json<DhcpStatus> {
     let rt = state.runtime.load();
-    Json(DhcpStatus::from_reserved(&rt.config.dhcp_reserved))
+    Json(state.dhcp.status(&rt.config.dhcp))
+}
+
+#[derive(Deserialize)]
+struct DhcpV4PoolInput {
+    start: String,
+    end: String,
+    netmask: Option<String>,
+    lease_secs: u32,
+}
+
+#[derive(Deserialize)]
+struct DhcpV6PrefixInput {
+    start: String,
+    end: Option<String>,
+    prefix_len: u8,
+    mode: crate::config::Ipv6RangeMode,
+    ra_names: bool,
+    lease_secs: u32,
+    #[serde(default)]
+    constructor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DhcpSettingsUpdate {
+    v4_enabled: bool,
+    v6_enabled: bool,
+    enable_ra: bool,
+    domain: Option<String>,
+    authoritative: bool,
+    interface: Option<String>,
+    server_ip: Option<String>,
+    mtu: Option<u16>,
+    routers: Vec<String>,
+    dns_v4: Vec<String>,
+    dns_v6: Vec<String>,
+    domain_search_v6: Vec<String>,
+    ra_interval_secs: u64,
+    ra_router_lifetime_secs: u16,
+    ra_preference: crate::config::RaPreference,
+    v4_pools: Vec<DhcpV4PoolInput>,
+    v6_prefixes: Vec<DhcpV6PrefixInput>,
+}
+
+async fn persist_dhcp_and_reload(
+    state: Arc<AppState>,
+    new_dhcp: crate::config::DhcpConfig,
+    restart_servers: bool,
+) -> Result<DhcpStatus, (StatusCode, String)> {
+    let _guard = state.reload_lock.lock().await;
+    let mut cfg = state.runtime.load().config.clone();
+    cfg.dhcp = new_dhcp;
+
+    let existing = if state.config_path.exists() {
+        fs::read_to_string(&state.config_path).unwrap_or_else(|_| Config::default_config_text())
+    } else {
+        Config::default_config_text()
+    };
+    let rewritten = crate::config::writer::rewrite_config_with_dhcp(&existing, &cfg.dhcp);
+    let base_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let (validated, _warnings) = Config::validate_str(&rewritten, base_dir).map_err(|errs| {
+        let msg = errs
+            .into_iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        (StatusCode::BAD_REQUEST, msg)
+    })?;
+
+    if let Some(parent) = state.config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp = state.config_path.with_extension("conf.tmp");
+    fs::write(&tmp, &rewritten)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("write failed: {e}")))?;
+    fs::rename(&tmp, &state.config_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("rename failed: {e}")))?;
+
+    let status_dhcp = validated.dhcp.clone();
+    state
+        .apply_config(validated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if restart_servers {
+        crate::dhcp::DhcpService::restart_services(state.clone()).await;
+    }
+
+    Ok(state.dhcp.status(&status_dhcp))
+}
+
+async fn put_dhcp_settings(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DhcpSettingsUpdate>,
+) -> impl IntoResponse {
+    let mut dhcp = state.runtime.load().config.dhcp.clone();
+    dhcp.v4_enabled = Some(req.v4_enabled);
+    dhcp.v6_enabled = Some(req.v6_enabled);
+    dhcp.enable_ra = req.enable_ra;
+    dhcp.authoritative = req.authoritative;
+    dhcp.domain = req
+        .domain
+        .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    dhcp.interface = req
+        .interface
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    dhcp.server_ip = match req.server_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid server IP: {s}") })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    dhcp.mtu = req.mtu.map(|m| m.clamp(576, 9216));
+
+    let mut routers = Vec::new();
+    for s in req.routers.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        match s.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => routers.push(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid router IP: {s}") })),
+                );
+            }
+        }
+    }
+    dhcp.routers = routers;
+
+    let mut dns_v4 = Vec::new();
+    for s in req.dns_v4.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        match s.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => dns_v4.push(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv4 DNS: {s}") })),
+                );
+            }
+        }
+    }
+    dhcp.dns_v4 = dns_v4;
+
+    let mut dns_v6 = Vec::new();
+    for s in req.dns_v6.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        match s.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => dns_v6.push(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv6 DNS: {s}") })),
+                );
+            }
+        }
+    }
+    dhcp.dns_v6 = dns_v6;
+
+    dhcp.domain_search_v6 = req
+        .domain_search_v6
+        .into_iter()
+        .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    dhcp.ra_interval_secs = req.ra_interval_secs.max(4);
+    dhcp.ra_router_lifetime_secs = req.ra_router_lifetime_secs.min(9000);
+    dhcp.ra_preference = req.ra_preference;
+
+    let mut v4_ranges = Vec::new();
+    for p in req.v4_pools {
+        let Ok(start) = p.start.trim().parse::<std::net::Ipv4Addr>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv4 pool start: {}", p.start) })),
+            );
+        };
+        let Ok(end) = p.end.trim().parse::<std::net::Ipv4Addr>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv4 pool end: {}", p.end) })),
+            );
+        };
+        if u32::from(start) > u32::from(end) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("IPv4 pool start ({start}) exceeds end ({end})") })),
+            );
+        }
+        let netmask = match p.netmask.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ms) => match ms.parse::<std::net::Ipv4Addr>() {
+                Ok(m) => Some(m),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": format!("Invalid netmask: {ms}") })),
+                    );
+                }
+            },
+            None => None,
+        };
+        v4_ranges.push(crate::config::DhcpV4Range {
+            start,
+            end,
+            netmask,
+            lease_secs: p.lease_secs.max(60),
+        });
+    }
+    dhcp.v4_ranges = v4_ranges;
+
+    let mut v6_ranges = Vec::new();
+    for p in req.v6_prefixes {
+        let Ok(start) = p.start.trim().parse::<std::net::Ipv6Addr>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv6 prefix start: {}", p.start) })),
+            );
+        };
+        let end = match p.end.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(es) => match es.parse::<std::net::Ipv6Addr>() {
+                Ok(ip6) => Some(ip6),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv6 end: {es}") })),
+                    );
+                }
+            },
+            None => None,
+        };
+        if p.prefix_len > 128 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv6 prefix len: {}", p.prefix_len) })),
+            );
+        }
+        let constructor = p
+            .constructor
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        v6_ranges.push(crate::config::DhcpV6Range {
+            start,
+            end,
+            prefix_len: p.prefix_len,
+            mode: p.mode,
+            ra_names: p.ra_names,
+            lease_secs: p.lease_secs.max(60),
+            constructor,
+        });
+    }
+    dhcp.v6_ranges = v6_ranges;
+
+    match persist_dhcp_and_reload(state, dhcp, true).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "status": status })),
+        ),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "ok": false, "error": msg }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DhcpStaticHostRequest {
+    mac: Option<String>,
+    duid: Option<String>,
+    hostname: Option<String>,
+    ipv4: Option<String>,
+    ipv6: Option<String>,
+    lease_secs: Option<u32>,
+    edit_index: Option<usize>,
+}
+
+fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.trim().split([':', '-']).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_hex_duid(s: &str) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| *c != ':' && *c != '-' && !c.is_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+async fn post_dhcp_static_host(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DhcpStaticHostRequest>,
+) -> impl IntoResponse {
+    let mac = match req.mac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match parse_mac_str(s) {
+            Some(m) => Some(m),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid MAC address: {s}") })),
+                );
+            }
+        },
+        None => None,
+    };
+    let duid = match req.duid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match parse_hex_duid(s) {
+            Some(d) => Some(d),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid DUID hex: {s}") })),
+                );
+            }
+        },
+        None => None,
+    };
+    let hostname = req
+        .hostname
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let ipv4 = match req.ipv4.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv4 address: {s}") })),
+                );
+            }
+        },
+        None => None,
+    };
+    let ipv6 = match req.ipv6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("Invalid IPv6 address: {s}") })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    if mac.is_none() && duid.is_none() && hostname.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Provide at least MAC, DUID, or hostname" })),
+        );
+    }
+
+    let entry = crate::config::DhcpStaticHost {
+        mac,
+        duid: duid.clone(),
+        hostname,
+        ipv4,
+        ipv6,
+        lease_secs: req.lease_secs.map(|s| s.max(60)),
+    };
+
+    let mut dhcp = state.runtime.load().config.dhcp.clone();
+    if let Some(idx) = req.edit_index {
+        if idx >= dhcp.static_hosts.len() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "static host index out of range" })),
+            );
+        }
+        dhcp.static_hosts[idx] = entry;
+    } else if let Some(pos) = dhcp.static_hosts.iter().position(|h| {
+        (mac.is_some() && h.mac == mac) || (duid.is_some() && h.duid == duid)
+    }) {
+        dhcp.static_hosts[pos] = entry;
+    } else {
+        dhcp.static_hosts.push(entry);
+    }
+
+    match persist_dhcp_and_reload(state, dhcp, false).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "status": status })),
+        ),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "ok": false, "error": msg }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DhcpStaticDeleteQuery {
+    index: usize,
+}
+
+async fn delete_dhcp_static_host(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DhcpStaticDeleteQuery>,
+) -> impl IntoResponse {
+    let mut dhcp = state.runtime.load().config.dhcp.clone();
+    if q.index >= dhcp.static_hosts.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "static host index out of range" })),
+        );
+    }
+    dhcp.static_hosts.remove(q.index);
+
+    match persist_dhcp_and_reload(state, dhcp, false).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "status": status })),
+        ),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "ok": false, "error": msg }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DhcpLeaseDeleteQuery {
+    ip: String,
+}
+
+async fn delete_dhcp_lease(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DhcpLeaseDeleteQuery>,
+) -> impl IntoResponse {
+    let Ok(ip) = q.ip.parse::<std::net::IpAddr>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "invalid IP address" })),
+        );
+    };
+    let removed = state.dhcp.leases.revoke_ip(ip);
+    if removed {
+        if let Some(path) = state.runtime.load().config.dhcp.lease_file.clone() {
+            let leases = state.dhcp.leases.clone();
+            let _ = tokio::task::spawn_blocking(move || leases.save_to_file(&path)).await;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": removed, "ip": q.ip })),
+    )
+}
+
+async fn post_dhcp_ra_announce(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let cfg = state.runtime.load().config.dhcp.clone();
+    let pkt = crate::dhcp::ra::build_router_advertisement(&cfg, None, None);
+    let (_v4, _v6, ra_status) = state.dhcp.leases.get_statuses();
+    let triggered = ra_status.starts_with("active");
+    if triggered {
+        state.dhcp.trigger_ra_announce();
+    }
+    let (flag_m, flag_o) = cfg.effective_ra_flags();
+    let prefixes = crate::dhcp::iface::resolve_v6_ranges(&cfg)
+        .iter()
+        .filter(|r| !r.range.start.is_unspecified())
+        .count();
+    Json(serde_json::json!({
+        "ok": true,
+        "triggered": triggered,
+        "ra_status": ra_status,
+        "packet_bytes": pkt.len(),
+        "flag_m": flag_m,
+        "flag_o": flag_o,
+        "prefixes": prefixes,
+    }))
 }

@@ -1,7 +1,9 @@
+use anyhow::Context;
 use clap::Parser;
 use opendns::cache::persist::{load_snapshot, save_snapshot, spawn_persist_loop};
 use opendns::cache::prefetch::spawn_prefetch_loop;
 use opendns::config::Config;
+use opendns::dhcp::DhcpService;
 use opendns::dns::handler::AppState;
 use opendns::dns::{bind_dns_listeners, spawn_dns_servers};
 use opendns::web::spawn_webui_server;
@@ -89,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let persist_path = cfg.cache.persist_file.clone();
+    let dhcp_lease_path = cfg.dhcp.lease_file.clone();
     let webui_enabled = cfg.webui.enabled;
     let webui_listen = cfg.webui.listen.clone();
     let dns_listen_addrs = cfg.listen_addresses.clone();
@@ -113,6 +116,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Load persisted DHCP leases if present
+    if let Some(ref path) = dhcp_lease_path {
+        match state.dhcp.leases.load_from_file(path) {
+            Ok((v4, v6)) => {
+                if v4 > 0 || v6 > 0 {
+                    tracing::info!(
+                        "Restored DHCP leases from {} ({v4} IPv4, {v6} IPv6)",
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to restore DHCP leases {}: {e}", path.display());
+            }
+        }
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Bind & start DNS UDP/TCP listeners
@@ -122,14 +142,23 @@ async fn main() -> anyhow::Result<()> {
     }
     spawn_dns_servers(state.clone(), dns_listeners, shutdown_rx.clone());
 
+    // Start DHCPv4 / DHCPv6 / IPv6 RA (SLAAC) services when configured
+    DhcpService::restart_services(state.clone()).await;
+
     // Start background proactive prefetch & periodic persistence tasks
     spawn_prefetch_loop(state.clone(), shutdown_rx.clone());
     spawn_persist_loop(state.clone(), shutdown_rx.clone());
 
     // Start embedded React WebUI + REST API
     if webui_enabled {
-        let web_addr: SocketAddr = webui_listen.parse()?;
-        let web_listener = TcpListener::bind(web_addr).await?;
+        let web_addr: SocketAddr = webui_listen
+            .parse()
+            .with_context(|| format!("invalid webui-listen address: '{webui_listen}'"))?;
+        let web_listener = TcpListener::bind(web_addr).await.with_context(|| {
+            format!(
+                "failed to bind WebUI HTTP server on {web_addr} (port may be in use or reserved by Windows Hyper-V/WSL; try --webui-listen 127.0.0.1:18080 or another port)"
+            )
+        })?;
         let actual_web_addr = web_listener.local_addr()?;
         tracing::info!("WebUI listening on http://{actual_web_addr}");
         spawn_webui_server(state.clone(), web_listener, shutdown_rx.clone());
@@ -160,13 +189,21 @@ async fn main() -> anyhow::Result<()> {
     wait_for_shutdown().await;
     tracing::info!("Shutting down OpenDNS...");
     let _ = shutdown_tx.send(true);
+    state.dhcp.shutdown_services();
 
-    // Persist cache snapshot on clean shutdown
+    // Persist cache & DHCP leases on clean shutdown
     let final_persist_path = state.runtime.load().config.cache.persist_file.clone();
     if let Some(path) = final_persist_path {
         match save_snapshot(&state.cache, &path) {
             Ok(n) => tracing::info!("Saved {n} cache entries to {}", path.display()),
             Err(e) => tracing::warn!("Failed to save cache snapshot on shutdown: {e}"),
+        }
+    }
+    let final_lease_path = state.runtime.load().config.dhcp.lease_file.clone();
+    if let Some(path) = final_lease_path {
+        match state.dhcp.leases.save_to_file(&path) {
+            Ok(n) => tracing::info!("Saved {n} DHCP leases to {}", path.display()),
+            Err(e) => tracing::warn!("Failed to save DHCP leases on shutdown: {e}"),
         }
     }
 

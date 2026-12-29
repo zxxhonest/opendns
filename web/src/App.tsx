@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Database,
   FileCode2,
+  KeyRound,
   LayoutDashboard,
   ListFilter,
   Menu,
@@ -9,11 +10,12 @@ import {
   Network,
   RefreshCw,
   Route,
-  Shield,
   Sun,
 } from 'lucide-react';
-import { apiFetch, formatUptime } from './api';
+import { AUTH_REQUIRED_EVENT, apiFetch, formatUptime, getStoredToken } from './api';
 import type { OverviewResponse } from './api';
+import { BrandIcon } from './components/BrandIcon';
+import { TokenModal } from './components/TokenModal';
 import { useI18n } from './i18n';
 import type { MessageKey } from './i18n/zh';
 import { Dashboard } from './pages/Dashboard';
@@ -31,7 +33,7 @@ const NAV_ITEMS: { key: TabKey; labelKey: MessageKey; icon: React.ReactNode; bad
   { key: 'cache', labelKey: 'app.nav.cache', icon: <Database size={17} /> },
   { key: 'routing', labelKey: 'app.nav.routing', icon: <Route size={17} /> },
   { key: 'config', labelKey: 'app.nav.config', icon: <FileCode2 size={17} /> },
-  { key: 'dhcp', labelKey: 'app.nav.dhcp', icon: <Network size={17} />, badgeKey: 'app.nav.phase2Badge' },
+  { key: 'dhcp', labelKey: 'app.nav.dhcp', icon: <Network size={17} /> },
 ];
 
 export default function App() {
@@ -50,6 +52,10 @@ export default function App() {
     version: '0.1.0',
   });
   const [reloadToast, setReloadToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [hasToken, setHasToken] = useState(() => Boolean(getStoredToken()));
+  const [authEpoch, setAuthEpoch] = useState(0);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -57,22 +63,34 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    const onAuthRequired = () => setAuthRequired(true);
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, []);
+
+  useEffect(() => {
+    if (!autoRefresh || authRequired) return;
     const timer = window.setInterval(() => setRefreshTick((tick) => tick + 1), 3000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh]);
+  }, [autoRefresh, authRequired]);
 
   useEffect(() => {
     apiFetch<OverviewResponse>('/api/overview')
-      .then((ov) =>
+      .then((ov) => {
+        setAuthRequired(false);
         setStatusMeta({
           online: true,
           uptime: ov.metrics.uptime_secs,
           qps: ov.metrics.qps,
           version: ov.version,
-        }),
-      )
-      .catch(() => setStatusMeta((s) => ({ ...s, online: false })));
+        });
+      })
+      .catch((e: Error & { status?: number }) => {
+        if (e.status === 401) {
+          setAuthRequired(true);
+        }
+        setStatusMeta((s) => ({ ...s, online: false }));
+      });
   }, [refreshTick]);
 
   const handleReload = async () => {
@@ -86,15 +104,43 @@ export default function App() {
     window.setTimeout(() => setReloadToast(null), 3000);
   };
 
+  const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+
+  const handleAuthenticated = () => {
+    setHasToken(Boolean(getStoredToken()));
+    setAuthRequired(false);
+    setAuthModalOpen(false);
+    setAuthEpoch((v) => v + 1);
+    setRefreshTick((tick) => tick + 1);
+  };
+
+  const handleTokenCleared = () => {
+    setHasToken(false);
+    setAuthModalOpen(false);
+    setAuthEpoch((v) => v + 1);
+    setRefreshTick((tick) => tick + 1);
+  };
+
   const currentNav = NAV_ITEMS.find((n) => n.key === tab)!;
+
+  if (authRequired) {
+    return (
+      <TokenModal
+        mode="gate"
+        hasStoredToken={hasToken}
+        onAuthenticated={handleAuthenticated}
+        onCleared={handleTokenCleared}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      />
+    );
+  }
 
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
         <div className="sidebar-brand">
-          <div className="brand-icon">
-            <Shield size={18} />
-          </div>
+          <BrandIcon size={34} />
           <div>
             <div className="brand-title">OpenDNS</div>
             <div className="brand-sub">{t('app.brandSub', { version: statusMeta.version })}</div>
@@ -183,8 +229,16 @@ export default function App() {
               </button>
             </div>
             <button
+              className={`btn btn-icon ${hasToken ? 'btn-active' : ''}`}
+              onClick={() => setAuthModalOpen(true)}
+              title={t('auth.manageBtn')}
+              aria-label={t('auth.manageBtn')}
+            >
+              <KeyRound size={15} />
+            </button>
+            <button
               className="btn btn-icon"
-              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              onClick={toggleTheme}
               title={t('app.themeToggle')}
               aria-label={t('app.themeToggle')}
             >
@@ -193,15 +247,27 @@ export default function App() {
           </div>
         </header>
 
-        <main className="content">
+        <main className="content" key={authEpoch}>
           {tab === 'overview' && <Dashboard refreshTick={refreshTick} />}
           {tab === 'logs' && <QueryLogs refreshTick={refreshTick} />}
           {tab === 'cache' && <CacheInspector refreshTick={refreshTick} />}
           {tab === 'routing' && <UpstreamsRouting refreshTick={refreshTick} />}
           {tab === 'config' && <ConfigEditor />}
-          {tab === 'dhcp' && <DhcpPreview />}
+          {tab === 'dhcp' && <DhcpPreview refreshTick={refreshTick} />}
         </main>
       </div>
+
+      {authModalOpen && (
+        <TokenModal
+          mode="modal"
+          hasStoredToken={hasToken}
+          onAuthenticated={handleAuthenticated}
+          onCleared={handleTokenCleared}
+          onClose={() => setAuthModalOpen(false)}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+        />
+      )}
     </div>
   );
 }

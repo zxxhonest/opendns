@@ -497,25 +497,112 @@ fn parse_into(
                 cfg.webui.auth_token = val_opt.filter(|s| !s.is_empty()).map(str::to_string);
             }
 
-            // Reserved DHCP directives (Phase 2)
+            // DHCPv4 / DHCPv6 / IPv6 RA directives
+            "dhcp-enabled" => {
+                if let Some(b) = parse_opt_bool(val_opt) {
+                    cfg.dhcp.v4_enabled = Some(b);
+                } else {
+                    push_err(errors, line_no, "invalid boolean for dhcp-enabled".into());
+                }
+            }
+            "dhcpv6-enabled" => {
+                if let Some(b) = parse_opt_bool(val_opt) {
+                    cfg.dhcp.v6_enabled = Some(b);
+                } else {
+                    push_err(errors, line_no, "invalid boolean for dhcpv6-enabled".into());
+                }
+            }
             "dhcp-range" => {
                 if let Some(v) = require_val(errors) {
-                    cfg.dhcp_reserved.ranges.push(v);
+                    match parse_dhcp_range(&v) {
+                        Ok(ParsedRange::V4(r)) => cfg.dhcp.v4_ranges.push(r),
+                        Ok(ParsedRange::V6(r, warn_opt)) => {
+                            if let Some(w) = warn_opt {
+                                warnings.push(format!("line {line_no}: {w}"));
+                            }
+                            cfg.dhcp.v6_ranges.push(r);
+                        }
+                        Err(msg) => push_err(errors, line_no, msg),
+                    }
                 }
             }
             "dhcp-host" => {
                 if let Some(v) = require_val(errors) {
-                    cfg.dhcp_reserved.hosts.push(v);
+                    match parse_dhcp_host(&v) {
+                        Ok(h) => cfg.dhcp.static_hosts.push(h),
+                        Err(msg) => push_err(errors, line_no, msg),
+                    }
                 }
             }
             "dhcp-option" => {
                 if let Some(v) = require_val(errors) {
-                    cfg.dhcp_reserved.options.push(v);
+                    if let Err(msg) = apply_dhcp_option(&v, &mut cfg.dhcp) {
+                        push_err(errors, line_no, msg);
+                    }
                 }
             }
-            "dhcp-leasefile" => {
+            "dhcp-leasefile" => match val_opt {
+                Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("none") => {
+                    cfg.dhcp.lease_file = Some(resolve_path(base_dir, v));
+                }
+                _ => cfg.dhcp.lease_file = None,
+            },
+            "dhcp-authoritative" => {
+                if let Some(b) = parse_opt_bool(val_opt) {
+                    cfg.dhcp.authoritative = b;
+                } else {
+                    push_err(errors, line_no, "invalid boolean for dhcp-authoritative".into());
+                }
+            }
+            "dhcp-interface" | "interface" => {
                 if let Some(v) = require_val(errors) {
-                    cfg.dhcp_reserved.lease_file = Some(v);
+                    cfg.dhcp.interface = Some(v);
+                }
+            }
+            "dhcp-server-ip" => {
+                if let Some(v) = require_val(errors) {
+                    match v.parse::<Ipv4Addr>() {
+                        Ok(ip) => cfg.dhcp.server_ip = Some(ip),
+                        Err(_) => push_err(errors, line_no, format!("invalid dhcp-server-ip: '{v}'")),
+                    }
+                }
+            }
+            "dhcp-port" => {
+                if let Some(v) = require_val(errors) {
+                    match v.parse::<u16>() {
+                        Ok(p) => cfg.dhcp.v4_port = p,
+                        Err(_) => push_err(errors, line_no, format!("invalid dhcp-port: '{v}'")),
+                    }
+                }
+            }
+            "dhcpv6-port" => {
+                if let Some(v) = require_val(errors) {
+                    match v.parse::<u16>() {
+                        Ok(p) => cfg.dhcp.v6_port = p,
+                        Err(_) => push_err(errors, line_no, format!("invalid dhcpv6-port: '{v}'")),
+                    }
+                }
+            }
+            "domain" => {
+                if let Some(v) = require_val(errors) {
+                    let dom = v.split(',').next().unwrap_or(&v).trim().trim_matches('.').to_ascii_lowercase();
+                    if !dom.is_empty() {
+                        cfg.dhcp.domain = Some(dom);
+                    }
+                }
+            }
+            "enable-ra" => {
+                if let Some(b) = parse_opt_bool(val_opt) {
+                    cfg.dhcp.enable_ra = b;
+                } else {
+                    push_err(errors, line_no, "invalid boolean for enable-ra".into());
+                }
+            }
+            "ra-param" => {
+                if let Some(v) = require_val(errors) {
+                    if let Err(msg) = apply_ra_param(&v, &mut cfg.dhcp) {
+                        push_err(errors, line_no, msg);
+                    }
                 }
             }
 
@@ -627,11 +714,397 @@ fn finalize_and_check(cfg: &Config, errors: &mut Vec<ConfigError>, warnings: &mu
             }
         }
     }
-    if !cfg.dhcp_reserved.ranges.is_empty() || !cfg.dhcp_reserved.hosts.is_empty() {
+    for r in &cfg.dhcp.v4_ranges {
+        if u32::from(r.start) > u32::from(r.end) {
+            errors.push(ConfigError {
+                file: None,
+                line: 0,
+                message: format!("dhcp-range start IP ({}) exceeds end IP ({})", r.start, r.end),
+            });
+        }
+    }
+    for r in &cfg.dhcp.v6_ranges {
+        if r.prefix_len > 128 {
+            errors.push(ConfigError {
+                file: None,
+                line: 0,
+                message: format!("dhcp-range IPv6 prefix length ({}) cannot exceed 128", r.prefix_len),
+            });
+        }
+        if let Some(end) = r.end {
+            if u128::from(r.start) > u128::from(end) {
+                errors.push(ConfigError {
+                    file: None,
+                    line: 0,
+                    message: format!("dhcp-range IPv6 start ({}) exceeds end ({end})", r.start),
+                });
+            }
+        }
+    }
+    if cfg.dhcp.enable_ra && cfg.dhcp.ra_interval_secs < 4 {
+        errors.push(ConfigError {
+            file: None,
+            line: 0,
+            message: format!(
+                "ra-param interval ({}) must be at least 4 seconds",
+                cfg.dhcp.ra_interval_secs
+            ),
+        });
+    }
+    if cfg.dhcp.enable_ra && cfg.dhcp.v6_ranges.is_empty() {
         warnings.push(
-            "DHCP directives were parsed and stored; DHCPv4 service is scheduled for Phase 2".into(),
+            "enable-ra is set without any IPv6 dhcp-range; RA announcements will remain idle until an IPv6 range is configured".into(),
         );
     }
+}
+
+enum ParsedRange {
+    V4(super::DhcpV4Range),
+    V6(super::DhcpV6Range, Option<String>),
+}
+
+fn parse_lease_secs(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "infinite" {
+        return Some(u32::MAX);
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n.max(60));
+    }
+    if s.len() < 2 {
+        return None;
+    }
+    let (num_part, unit) = s.split_at(s.len() - 1);
+    let n = num_part.parse::<u64>().ok()?;
+    let mult: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return None,
+    };
+    Some(n.saturating_mul(mult).clamp(60, u32::MAX as u64) as u32)
+}
+
+fn parse_dhcp_range(v: &str) -> Result<ParsedRange, String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("dhcp-range cannot be empty".into());
+    }
+    // Skip optional dnsmasq tag prefix like `set:lan,` or `tag:lan,`
+    let start_idx = if parts[0].starts_with("set:") || parts[0].starts_with("tag:") {
+        1
+    } else {
+        0
+    };
+    let rest = &parts[start_idx..];
+    if rest.is_empty() {
+        return Err(format!("dhcp-range '{v}' missing IP range"));
+    }
+
+    // Check IPv6 vs IPv4
+    if rest[0].contains(':') || rest[0].eq_ignore_ascii_case("::") {
+        let start = rest[0]
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("invalid IPv6 dhcp-range start: '{}'", rest[0]))?;
+        let mut end: Option<Ipv6Addr> = None;
+        let mut prefix_len: u8 = 64;
+        let mut ra_only = false;
+        let mut slaac = false;
+        let mut ra_stateless = false;
+        let mut ra_names = false;
+        let mut lease_secs: u32 = 43_200; // 12h default
+        let mut constructor: Option<String> = None;
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
+        let mut warn: Option<String> = None;
+
+        for tok in &rest[1..] {
+            let lower = tok.to_ascii_lowercase();
+            if let Ok(ip6) = tok.parse::<Ipv6Addr>() {
+                end = Some(ip6);
+            } else if lower == "ra-only" {
+                ra_only = true;
+            } else if lower == "slaac" {
+                slaac = true;
+            } else if lower == "ra-stateless" {
+                ra_stateless = true;
+            } else if lower == "ra-names" {
+                ra_names = true;
+            } else if lower.starts_with("constructor:") {
+                let iface = tok[12..].trim();
+                if iface.is_empty() {
+                    return Err("constructor: requires an interface name".into());
+                }
+                constructor = Some(iface.to_string());
+                #[cfg(not(target_os = "linux"))]
+                {
+                    warn = Some(format!(
+                        "'{tok}' resolves interface prefixes dynamically on Linux only"
+                    ));
+                }
+            } else if let Ok(p) = tok.parse::<u8>() {
+                if p <= 128 && p > 0 && end.is_none() && tok.len() <= 3 {
+                    prefix_len = p;
+                } else {
+                    lease_secs = p.max(1) as u32;
+                }
+            } else if let Some(secs) = parse_lease_secs(tok) {
+                lease_secs = secs;
+            } else {
+                return Err(format!("unrecognized token '{tok}' in IPv6 dhcp-range '{v}'"));
+            }
+        }
+
+        let mode = if ra_only {
+            super::Ipv6RangeMode::RaOnly
+        } else if slaac && end.is_some() {
+            super::Ipv6RangeMode::SlaacStateful
+        } else if ra_stateless {
+            super::Ipv6RangeMode::RaStateless
+        } else if slaac {
+            super::Ipv6RangeMode::Slaac
+        } else if end.is_some() {
+            super::Ipv6RangeMode::Stateful
+        } else {
+            super::Ipv6RangeMode::Slaac
+        };
+
+        return Ok(ParsedRange::V6(
+            super::DhcpV6Range {
+                start,
+                end,
+                prefix_len,
+                mode,
+                ra_names,
+                lease_secs,
+                constructor,
+            },
+            warn,
+        ));
+    }
+
+    // IPv4 range: start,end[,netmask[,lease]] or start,end[,lease]
+    if rest.len() < 2 {
+        return Err("IPv4 dhcp-range requires at least <start_ip>,<end_ip>".into());
+    }
+    let start = rest[0]
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("invalid IPv4 dhcp-range start: '{}'", rest[0]))?;
+    let end = rest[1]
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("invalid IPv4 dhcp-range end: '{}'", rest[1]))?;
+    let mut netmask = None;
+    let mut lease_secs = 43_200u32; // 12h default
+
+    for tok in &rest[2..] {
+        if let Ok(mask) = tok.parse::<Ipv4Addr>() {
+            netmask = Some(mask);
+        } else if let Some(secs) = parse_lease_secs(tok) {
+            lease_secs = secs;
+        } else {
+            return Err(format!("unrecognized token '{tok}' in IPv4 dhcp-range '{v}'"));
+        }
+    }
+
+    Ok(ParsedRange::V4(super::DhcpV4Range {
+        start,
+        end,
+        netmask,
+        lease_secs,
+    }))
+}
+
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| *c != ':' && *c != '-').collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_dhcp_host(v: &str) -> Result<super::DhcpStaticHost, String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("dhcp-host cannot be empty".into());
+    }
+    let mut mac = None;
+    let mut duid = None;
+    let mut hostname = None;
+    let mut ipv4 = None;
+    let mut ipv6 = None;
+    let mut lease_secs = None;
+
+    for tok in parts {
+        if let Some(m) = parse_mac(tok) {
+            mac = Some(m);
+        } else if let Some(id_hex) = tok.strip_prefix("id:") {
+            duid = Some(
+                parse_hex_bytes(id_hex)
+                    .ok_or_else(|| format!("invalid hex DUID in dhcp-host: '{tok}'"))?,
+            );
+        } else if let Some(bracketed) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            ipv6 = Some(
+                bracketed
+                    .parse::<Ipv6Addr>()
+                    .map_err(|_| format!("invalid IPv6 in dhcp-host: '{tok}'"))?,
+            );
+        } else if let Ok(ip4) = tok.parse::<Ipv4Addr>() {
+            ipv4 = Some(ip4);
+        } else if let Ok(ip6) = tok.parse::<Ipv6Addr>() {
+            ipv6 = Some(ip6);
+        } else if let Some(secs) = parse_lease_secs(tok) {
+            lease_secs = Some(secs);
+        } else if !tok.starts_with("set:") && !tok.starts_with("tag:") && tok != "ignore" {
+            hostname = Some(tok.trim_end_matches('.').to_ascii_lowercase());
+        }
+    }
+
+    if mac.is_none() && duid.is_none() && hostname.is_none() {
+        return Err(format!("dhcp-host '{v}' must specify a MAC, id:<duid>, or hostname"));
+    }
+
+    Ok(super::DhcpStaticHost {
+        mac,
+        duid,
+        hostname,
+        ipv4,
+        ipv6,
+        lease_secs,
+    })
+}
+
+fn apply_dhcp_option(v: &str, dhcp: &mut super::DhcpConfig) -> Result<(), String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("dhcp-option cannot be empty".into());
+    }
+    let key = parts[0].to_ascii_lowercase();
+    let vals = &parts[1..];
+
+    match key.as_str() {
+        "1" | "option:netmask" => {
+            if let Some(s) = vals.first() {
+                dhcp.netmask_override = Some(
+                    s.parse::<Ipv4Addr>()
+                        .map_err(|_| format!("invalid netmask in dhcp-option: '{s}'"))?,
+                );
+            }
+        }
+        "3" | "option:router" => {
+            for s in vals {
+                let ip = s
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| format!("invalid router IP in dhcp-option: '{s}'"))?;
+                dhcp.routers.push(ip);
+            }
+        }
+        "6" | "option:dns-server" => {
+            for s in vals {
+                let ip = s
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| format!("invalid DNS IP in dhcp-option: '{s}'"))?;
+                dhcp.dns_v4.push(ip);
+            }
+        }
+        "15" | "option:domain-name" => {
+            if let Some(s) = vals.first() {
+                dhcp.domain = Some(s.trim_matches('.').to_ascii_lowercase());
+            }
+        }
+        "26" | "option:mtu" => {
+            if let Some(s) = vals.first() {
+                let mtu = s
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid MTU in dhcp-option: '{s}'"))?;
+                dhcp.mtu = Some(mtu.clamp(576, 9216));
+            }
+        }
+        "42" | "option:ntp-server" => {
+            for s in vals {
+                let ip = s
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| format!("invalid NTP IP in dhcp-option: '{s}'"))?;
+                dhcp.ntp_servers.push(ip);
+            }
+        }
+        "option6:dns-server" | "option6:23" => {
+            for s in vals {
+                let clean = s
+                    .strip_prefix('[')
+                    .and_then(|x| x.strip_suffix(']'))
+                    .unwrap_or(s);
+                let ip = clean
+                    .parse::<Ipv6Addr>()
+                    .map_err(|_| format!("invalid IPv6 DNS in dhcp-option: '{s}'"))?;
+                dhcp.dns_v6.push(ip);
+            }
+        }
+        "option6:domain-search" | "option6:24" => {
+            for s in vals {
+                let d = s.trim_matches('.').to_ascii_lowercase();
+                if !d.is_empty() {
+                    dhcp.domain_search_v6.push(d);
+                }
+            }
+        }
+        _ => return Err(format!("unsupported dhcp-option '{key}'")),
+    }
+    Ok(())
+}
+
+fn apply_ra_param(v: &str, dhcp: &mut super::DhcpConfig) -> Result<(), String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("ra-param cannot be empty".into());
+    }
+    let iface = parts[0];
+    if iface != "*" && dhcp.interface.is_none() {
+        dhcp.interface = Some(iface.to_string());
+    }
+    let mut nums = Vec::new();
+    for tok in &parts[1..] {
+        let lower = tok.to_ascii_lowercase();
+        if lower == "high" {
+            dhcp.ra_preference = super::RaPreference::High;
+        } else if lower == "low" {
+            dhcp.ra_preference = super::RaPreference::Low;
+        } else if lower == "medium" || lower == "med" {
+            dhcp.ra_preference = super::RaPreference::Medium;
+        } else if let Some(mtu_str) = lower.strip_prefix("mtu:") {
+            let mtu = mtu_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid MTU in ra-param: '{tok}'"))?;
+            dhcp.mtu = Some(mtu.clamp(1280, 9216));
+        } else if let Ok(n) = tok.parse::<u64>() {
+            nums.push(n);
+        } else {
+            return Err(format!("unrecognized token '{tok}' in ra-param '{v}'"));
+        }
+    }
+    if let Some(&interval) = nums.first() {
+        dhcp.ra_interval_secs = interval;
+    }
+    if let Some(&lifetime) = nums.get(1) {
+        dhcp.ra_router_lifetime_secs = lifetime.min(9000) as u16;
+    }
+    Ok(())
 }
 
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -871,9 +1344,17 @@ prefetch=true
 prefetch-min-hits=3
 
 dhcp-range=192.168.1.100,192.168.1.200,12h
+dhcp-range=fd00:1::,slaac,ra-names,64,12h
 dhcp-host=aa:bb:cc:dd:ee:ff,pc,192.168.1.50
+dhcp-host=id:00:01:00:01:aa:bb:cc:dd,laptop,[fd00:1::50],1h
+dhcp-option=3,192.168.1.1
+dhcp-option=6,192.168.1.1
+dhcp-option=option6:dns-server,[fd00:1::1]
+enable-ra
+ra-param=eth0,high,mtu:1500,300,1800
+domain=home.lan
 "#;
-        let (cfg, warnings) = validate_config_str(conf, dir.path()).unwrap();
+        let (cfg, _warnings) = validate_config_str(conf, dir.path()).unwrap();
         assert_eq!(cfg.port, 5353);
         assert_eq!(cfg.listen_addresses, vec!["127.0.0.1", "::1"]);
         assert!(cfg.no_hosts);
@@ -888,9 +1369,19 @@ dhcp-host=aa:bb:cc:dd:ee:ff,pc,192.168.1.50
         assert_eq!(cfg.geosite_rules.len(), 2);
         assert_eq!(cfg.cache.cache_size, 10000);
         assert_eq!(cfg.cache.prefetch_min_hits, 3);
-        assert_eq!(cfg.dhcp_reserved.ranges.len(), 1);
-        assert_eq!(cfg.dhcp_reserved.hosts.len(), 1);
-        assert!(!warnings.is_empty());
+        assert_eq!(cfg.dhcp.v4_ranges.len(), 1);
+        assert_eq!(cfg.dhcp.v6_ranges.len(), 1);
+        assert_eq!(cfg.dhcp.v6_ranges[0].mode, super::super::Ipv6RangeMode::Slaac);
+        assert!(cfg.dhcp.v6_ranges[0].ra_names);
+        assert_eq!(cfg.dhcp.static_hosts.len(), 2);
+        assert!(cfg.dhcp.enable_ra);
+        assert_eq!(cfg.dhcp.ra_preference, super::super::RaPreference::High);
+        assert_eq!(cfg.dhcp.ra_interval_secs, 300);
+        assert_eq!(cfg.dhcp.ra_router_lifetime_secs, 1800);
+        assert_eq!(cfg.dhcp.mtu, Some(1500));
+        assert_eq!(cfg.dhcp.domain.as_deref(), Some("home.lan"));
+        assert_eq!(cfg.dhcp.routers, vec![Ipv4Addr::new(192, 168, 1, 1)]);
+        assert_eq!(cfg.dhcp.dns_v6.len(), 1);
 
         // Test conf-dir loading
         let main_conf = format!("conf-dir={}\nserver=1.1.1.1\n", dir.path().display());

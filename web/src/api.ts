@@ -233,18 +233,159 @@ export interface ConfigValidationResponse {
   warnings: string[];
 }
 
+export interface DhcpStatsView {
+  v4_discovers: number;
+  v4_offers: number;
+  v4_acks: number;
+  v4_naks: number;
+  v4_releases: number;
+  v6_solicits: number;
+  v6_replies: number;
+  v6_info_replies: number;
+  ra_sent: number;
+  rs_received: number;
+}
+
+export interface DhcpV4PoolView {
+  start: string;
+  end: string;
+  netmask: string;
+  lease_secs: number;
+  total: number;
+  used: number;
+}
+
+export interface DhcpV6PrefixView {
+  start: string;
+  end: string | null;
+  prefix_len: number;
+  mode: 'ra_only' | 'slaac' | 'ra_stateless' | 'stateful' | 'slaac_stateful';
+  ra_names: boolean;
+  lease_secs: number;
+  constructor?: string | null;
+  resolved_prefixes?: string[];
+  flag_a: boolean;
+  flag_l: boolean;
+  flag_m: boolean;
+  flag_o: boolean;
+}
+
+export interface DhcpStaticHostView {
+  mac: string | null;
+  duid: string | null;
+  hostname: string | null;
+  ipv4: string | null;
+  ipv6: string | null;
+  lease_secs: number | null;
+}
+
+export interface DhcpLeaseView {
+  family: 'v4' | 'v6';
+  ip: string;
+  identifier: string;
+  hostname: string | null;
+  remaining_secs: number;
+  is_static: boolean;
+}
+
 export interface DhcpStatus {
-  enabled: boolean;
-  phase: string;
-  message: string;
-  parsed_ranges: string[];
-  parsed_hosts: string[];
-  parsed_options: string[];
+  v4_switch_on: boolean;
+  v6_switch_on: boolean;
+  v4_enabled: boolean;
+  v6_enabled: boolean;
+  ra_enabled: boolean;
+  v4_status: string;
+  v6_status: string;
+  ra_status: string;
+  v4_port: number;
+  v6_port: number;
+  server_ip: string | null;
+  domain: string | null;
+  interface: string | null;
+  authoritative: boolean;
+  mtu: number | null;
+  routers: string[];
+  dns_v4: string[];
+  dns_v6: string[];
+  domain_search_v6: string[];
+  ra_interval_secs: number;
+  ra_router_lifetime_secs: number;
+  ra_preference: 'high' | 'medium' | 'low';
+  ra_flag_m: boolean;
+  ra_flag_o: boolean;
   lease_file: string | null;
+  stats: DhcpStatsView;
+  v4_pools: DhcpV4PoolView[];
+  v6_prefixes: DhcpV6PrefixView[];
+  static_hosts: DhcpStaticHostView[];
+  leases: DhcpLeaseView[];
+}
+
+export interface DhcpSettingsPayload {
+  v4_enabled: boolean;
+  v6_enabled: boolean;
+  enable_ra: boolean;
+  domain: string | null;
+  authoritative: boolean;
+  interface: string | null;
+  server_ip: string | null;
+  mtu: number | null;
+  routers: string[];
+  dns_v4: string[];
+  dns_v6: string[];
+  domain_search_v6: string[];
+  ra_interval_secs: number;
+  ra_router_lifetime_secs: number;
+  ra_preference: 'high' | 'medium' | 'low';
+  v4_pools: { start: string; end: string; netmask: string | null; lease_secs: number }[];
+  v6_prefixes: {
+    start: string;
+    end: string | null;
+    prefix_len: number;
+    mode: DhcpV6PrefixView['mode'];
+    ra_names: boolean;
+    lease_secs: number;
+    constructor?: string | null;
+  }[];
+}
+
+export interface DhcpStaticHostPayload {
+  mac: string | null;
+  duid: string | null;
+  hostname: string | null;
+  ipv4: string | null;
+  ipv6: string | null;
+  lease_secs: number | null;
+  edit_index?: number | null;
+}
+
+export interface RaAnnounceResponse {
+  ok: boolean;
+  triggered: boolean;
+  ra_status: string;
+  packet_bytes: number;
+  flag_m: boolean;
+  flag_o: boolean;
+  prefixes: number;
+}
+
+export const TOKEN_STORAGE_KEY = 'opendns_token';
+export const AUTH_REQUIRED_EVENT = 'opendns:auth-required';
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+}
+
+export function setStoredToken(token: string): void {
+  localStorage.setItem(TOKEN_STORAGE_KEY, token);
+}
+
+export function clearStoredToken(): void {
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = localStorage.getItem('opendns_token');
+  const token = getStoredToken();
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
@@ -253,8 +394,11 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     headers['Authorization'] = `Bearer ${token}`;
   }
   const res = await fetch(url, { ...init, headers });
-  const data = (await res.json()) as T & { error?: string; message?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string };
   if (!res.ok) {
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+    }
     const errMsg = data?.error || data?.message || `HTTP ${res.status}`;
     throw Object.assign(new Error(errMsg), { data, status: res.status });
   }

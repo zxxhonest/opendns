@@ -20,6 +20,9 @@ const DIRECTIVE_DOCS: [string, MessageKey][] = [
   ['serve-stale-ttl=259200', 'config.doc.serveStaleTtl'],
   ['prefetch=true', 'config.doc.prefetch'],
   ['cache-persist-file=data/cache.json', 'config.doc.persist'],
+  ['dhcp-range=...', 'config.doc.dhcpRange'],
+  ['dhcp-host=...', 'config.doc.dhcpHost'],
+  ['enable-ra', 'config.doc.enableRa'],
 ];
 
 export const ConfigEditor: React.FC = () => {

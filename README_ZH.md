@@ -1,6 +1,12 @@
-# OpenDNS
+<p align="center">
+  <img src="./assets/logo.svg" alt="OpenDNS Logo" width="72" height="72" />
+</p>
 
-[English](./README.md) | **简体中文**
+<h1 align="center">OpenDNS</h1>
+
+<p align="center">
+  <a href="./README.md">English</a> | <strong>简体中文</strong>
+</p>
 
 使用 Rust 编写的高命中率家庭 DNS 服务器（Phase 1），兼容 `dnsmasq` 风格配置文件，内置 **RFC 8767 乐观缓存（Serve-Stale）**、热点域名主动预取与磁盘持久化，支持多上游 **UDP / TCP / DoT / DoH** 与 **GeoSite 分流**，并将现代扁平风格 React WebUI 单二进制内嵌发布。
 
@@ -26,7 +32,7 @@
   - **乐观缓存管理**：查看 Fresh/Stale/负缓存条目，支持单条刷新/删除、清理过期、清空与立即持久化；
   - **上游与分流**：上游健康与 EWMA 延迟面板、一键探测、GeoSite 与本地规则统计、交互式 **路由与解析测试器**；
   - **配置管理**：在线校验、保存热重载及常用指令速查；
-  - **DHCP（二期预留）**：展示已解析保留的 `dhcp-*` 配置项。
+  - **DHCPv4 / DHCPv6 与 IPv6 RA（SLAAC）**：查看 IPv4 地址池、IPv6 前缀与 `M/O/A/L` 标志（RDNSS / DNSSL）、活动租约回收、静态绑定、自动 DNS 域名，并支持手动触发 RA 通告。
 
 ## 快速开始
 
@@ -70,8 +76,8 @@ docker run -d --name opendns \
 
 ## 路线图
 
-- **Phase 1（当前）**：DNS 服务、4 层乐观缓存、主动预取、快照持久化、UDP/TCP/DoT/DoH 多上游、GeoSite 分流、拦截规则、双语内嵌 React WebUI
-- **Phase 2（规划中）**：DHCPv4 服务器（地址池分配、静态 MAC 绑定、租约持久化、客户端主机名自动注入本地 DNS 与 PTR 反查）
+- **Phase 1（已完成）**：DNS 服务、4 层乐观缓存、主动预取、快照持久化、UDP/TCP/DoT/DoH 多上游、GeoSite 分流、拦截规则、双语内嵌 React WebUI
+- **Phase 2（已完成）**：DHCPv4 服务器（DORA、静态 MAC 绑定、租约持久化、Authoritative NAK）、DHCPv6 服务器（有状态 `IA_NA` / Rapid Commit 与无状态 `INFORMATION_REQUEST`）、IPv6 RA 路由器通告 / SLAAC（`M`/`O`/`A`/`L` 标志、RDNSS、DNSSL、MTU、Linux RS 响应），以及租约主机名自动注入本地 DNS 与 PTR 反查（支持 `ra-names` EUI-64）
 
 ## 许可证
 

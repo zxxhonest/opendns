@@ -42,6 +42,7 @@ pub struct AppState {
     pub runtime: ArcSwap<RuntimeState>,
     pub cache: Arc<OptimisticCache>,
     pub metrics: Arc<Metrics>,
+    pub dhcp: Arc<crate::dhcp::DhcpService>,
     pub config_path: PathBuf,
     pub reload_lock: tokio::sync::Mutex<()>,
 }
@@ -69,6 +70,7 @@ impl AppState {
             runtime: ArcSwap::from_pointee(runtime),
             cache: Arc::new(OptimisticCache::new()),
             metrics,
+            dhcp: Arc::new(crate::dhcp::DhcpService::new()),
             config_path,
             reload_lock: tokio::sync::Mutex::new(()),
         })
@@ -148,7 +150,27 @@ impl AppState {
 
         // Enforce bogus-priv for reverse lookups of private IPs not in hosts
         let is_ptr = qtype_enum == RecordType::PTR;
-        let decision = rt.rules.evaluate(&domain, is_ptr);
+        let mut decision = rt.rules.evaluate(&domain, is_ptr);
+
+        // Auto-registered DHCPv4 / DHCPv6 / SLAAC ra-names local DNS fallback
+        if !matches!(decision, RuleDecision::LocalHost { .. } | RuleDecision::LocalPtr { .. }) {
+            if is_ptr {
+                if let Some((hostname, ttl)) =
+                    self.dhcp.leases.lookup_dns_ptr(&domain, &rt.config.dhcp)
+                {
+                    decision = RuleDecision::LocalPtr { hostname, ttl };
+                }
+            } else if let Some((ipv4, ipv6, ttl, source)) =
+                self.dhcp.leases.lookup_dns_host(&domain, &rt.config.dhcp)
+            {
+                decision = RuleDecision::LocalHost {
+                    ipv4,
+                    ipv6,
+                    ttl,
+                    source: source.to_string(),
+                };
+            }
+        }
 
         let (resp_wire, status, rule_label, upstream_used, answers_str, ttl_out) = match decision {
             RuleDecision::LocalHost {
@@ -531,7 +553,25 @@ impl AppState {
             .unwrap_or(RecordType::A);
         let qtype_u16: u16 = qtype.into();
         let rt = self.runtime.load_full();
-        let decision = rt.rules.evaluate(&norm_domain, qtype == RecordType::PTR);
+        let mut decision = rt.rules.evaluate(&norm_domain, qtype == RecordType::PTR);
+        if !matches!(decision, RuleDecision::LocalHost { .. } | RuleDecision::LocalPtr { .. }) {
+            if qtype == RecordType::PTR {
+                if let Some((hostname, ttl)) =
+                    self.dhcp.leases.lookup_dns_ptr(&norm_domain, &rt.config.dhcp)
+                {
+                    decision = RuleDecision::LocalPtr { hostname, ttl };
+                }
+            } else if let Some((ipv4, ipv6, ttl, source)) =
+                self.dhcp.leases.lookup_dns_host(&norm_domain, &rt.config.dhcp)
+            {
+                decision = RuleDecision::LocalHost {
+                    ipv4,
+                    ipv6,
+                    ttl,
+                    source: source.to_string(),
+                };
+            }
+        }
 
         let key = CacheKey::new(&norm_domain, qtype_u16, 1);
 

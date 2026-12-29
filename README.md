@@ -1,6 +1,12 @@
-# OpenDNS
+<p align="center">
+  <img src="./assets/logo.svg" alt="OpenDNS Logo" width="72" height="72" />
+</p>
 
-**English** | [简体中文](./README_ZH.md)
+<h1 align="center">OpenDNS</h1>
+
+<p align="center">
+  <strong>English</strong> | <a href="./README_ZH.md">简体中文</a>
+</p>
 
 A high hit-rate home DNS server written in Rust (Phase 1) with `dnsmasq`-style configuration, **RFC 8767 optimistic caching (Serve-Stale)**, proactive hot-domain prefetching, disk persistence, multi-upstream **UDP / TCP / DoT / DoH** routing with **GeoSite**, and a modern flat React WebUI embedded in a single binary.
 
@@ -26,7 +32,7 @@ A high hit-rate home DNS server written in Rust (Phase 1) with `dnsmasq`-style c
   - **Cache Inspector**: browse Fresh/Stale/Negative entries, refresh or delete individual keys, prune, flush, or persist on demand;
   - **Upstreams & Rules**: health/EWMA dashboard, one-click upstream latency probe, GeoSite & local rule summary, and interactive **Route & DNS Tester**;
   - **Configuration Editor**: online validation, save & hot reload, and directive quick reference;
-  - **DHCP (Phase 2 preview)**: displays parsed `dhcp-*` directives reserved for Phase 2.
+  - **DHCPv4 / DHCPv6 & IPv6 RA (SLAAC)**: manage IPv4 pools, IPv6 prefixes (`M`/`O`/`A`/`L` flags, RDNSS, DNSSL), active leases with revoke, static bindings, auto-DNS hostnames, and trigger RA announcements.
 
 ## Quick Start
 
@@ -70,8 +76,8 @@ See [Dockerfile](./Dockerfile) for multi-stage build details.
 
 ## Roadmap
 
-- **Phase 1 (Current)**: DNS server, 4-layer optimistic caching, proactive prefetching, snapshot persistence, UDP/TCP/DoT/DoH upstreams, GeoSite split routing, blocklists, and embedded bilingual React WebUI
-- **Phase 2 (Planned)**: DHCPv4 server (address pool allocation, static MAC bindings, lease persistence, automatic local DNS & PTR registration)
+- **Phase 1 (Complete)**: DNS server, 4-layer optimistic caching, proactive prefetching, snapshot persistence, UDP/TCP/DoT/DoH upstreams, GeoSite split routing, blocklists, and embedded bilingual React WebUI
+- **Phase 2 (Complete)**: DHCPv4 server (DORA, static MAC bindings, lease persistence, authoritative NAK), DHCPv6 server (stateful `IA_NA` + Rapid Commit & stateless `INFORMATION_REQUEST`), IPv6 Router Advertisements (RA) / SLAAC (`M`/`O`/`A`/`L` flags, RDNSS, DNSSL, MTU, RS handling on Linux), and automatic local DNS + PTR registration (including EUI-64 `ra-names`)
 
 ## License
 

@@ -1,6 +1,7 @@
 pub mod handler;
 pub mod packet;
 
+use anyhow::Context;
 use handler::AppState;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, SocketAddr};
@@ -31,7 +32,9 @@ pub fn bind_dns_listeners(listen_addresses: &[String], port: u16) -> anyhow::Res
             let _ = udp_sock.set_only_v6(true);
         }
         udp_sock.set_nonblocking(true)?;
-        udp_sock.bind(&sa.into())?;
+        udp_sock
+            .bind(&sa.into())
+            .with_context(|| format!("failed to bind DNS UDP on {sa}"))?;
         let std_udp: std::net::UdpSocket = udp_sock.into();
         let actual_addr = std_udp.local_addr()?;
         udp_sockets.push(Arc::new(UdpSocket::from_std(std_udp)?));
@@ -44,7 +47,9 @@ pub fn bind_dns_listeners(listen_addresses: &[String], port: u16) -> anyhow::Res
             let _ = tcp_sock.set_only_v6(true);
         }
         tcp_sock.set_nonblocking(true)?;
-        tcp_sock.bind(&tcp_sa.into())?;
+        tcp_sock
+            .bind(&tcp_sa.into())
+            .with_context(|| format!("failed to bind DNS TCP on {tcp_sa}"))?;
         tcp_sock.listen(128)?;
         let std_tcp: std::net::TcpListener = tcp_sock.into();
         tcp_listeners.push(TcpListener::from_std(std_tcp)?);
