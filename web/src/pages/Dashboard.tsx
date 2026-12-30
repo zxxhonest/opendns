@@ -96,9 +96,10 @@ export const Dashboard: React.FC<Props> = ({ refreshTick }) => {
     avg_qps: m.qps,
   };
 
-  const cacheDenom = Math.max(1, stats.fresh_hits + stats.stale_hits + stats.upstream);
-  const freshPct = (stats.fresh_hits / cacheDenom) * 100;
-  const stalePct = (stats.stale_hits / cacheDenom) * 100;
+  const totalDenom = Math.max(1, stats.total);
+  const freshPct = (stats.fresh_hits / totalDenom) * 100;
+  const stalePct = (stats.stale_hits / totalDenom) * 100;
+  const localPct = (stats.local_hits / totalDenom) * 100;
 
   const returnSlices: ReturnTypeSlice[] = [
     {
@@ -199,13 +200,15 @@ export const Dashboard: React.FC<Props> = ({ refreshTick }) => {
             title={t('dash.kpi.hitRateTitle', {
               fresh: freshPct.toFixed(1),
               stale: stalePct.toFixed(1),
+              local: localPct.toFixed(1),
             })}
           >
             <div className="progress-fill" style={{ width: `${freshPct}%`, background: 'var(--success)' }} />
             <div className="progress-fill" style={{ width: `${stalePct}%`, background: 'var(--amber)' }} />
+            <div className="progress-fill" style={{ width: `${localPct}%`, background: 'var(--info)' }} />
           </div>
           <div className="kpi-meta tabular">
-            <span>Fresh {stats.fresh_hits} · Stale {stats.stale_hits}</span>
+            <span>Fresh {stats.fresh_hits} · Stale {stats.stale_hits} · Local {stats.local_hits}</span>
             <span>{t('dash.kpi.fastRate', { value: stats.overall_fast_rate.toFixed(1) })}</span>
           </div>
         </div>

@@ -73,7 +73,7 @@ export const en: Record<MessageKey, string> = {
   'dash.serveStale': 'Serve-Stale: {value}',
   'dash.prefetch': 'Prefetch: {value}',
   'dash.kpi.hitRate': 'Cache Hit Rate · {range}',
-  'dash.kpi.hitRateTitle': 'Fresh {fresh}% / Stale {stale}%',
+  'dash.kpi.hitRateTitle': 'Fresh {fresh}% / Stale {stale}% / Local {local}%',
   'dash.kpi.fastRate': 'Fast {value}%',
   'dash.kpi.totalQueries': 'Total Queries · {range}',
   'dash.kpi.qpsRealtime': 'Live {value} QPS',
@@ -225,6 +225,7 @@ export const en: Record<MessageKey, string> = {
   'routing.local.blocklist': 'Blocked / Allowlist',
   'routing.local.address': 'address= Rules',
   'routing.local.domainServer': 'server=/domain/ Rules',
+  'routing.local.localDomains': 'Local-Only Domains (local=/.../)',
 
   // Config Editor
   'config.title': 'dnsmasq-Style Configuration',

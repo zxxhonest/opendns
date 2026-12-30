@@ -297,6 +297,18 @@ export const UpstreamsRouting: React.FC<Props> = ({ refreshTick }) => {
                 <div className="kpi-value" style={{ fontSize: 22 }}>{rules.domain_server_rules_count}</div>
               </div>
             </div>
+            {(rules.local_domains ?? []).length > 0 && (
+              <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+                <div className="card-sub" style={{ marginBottom: 8 }}>{t('routing.local.localDomains')}</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {(rules.local_domains ?? []).map((dom) => (
+                    <span key={dom} className="badge badge-fresh mono">
+                      local=/{dom}/
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

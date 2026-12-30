@@ -71,7 +71,7 @@ export const zh = {
   'dash.serveStale': 'Serve-Stale: {value}',
   'dash.prefetch': '热点预取: {value}',
   'dash.kpi.hitRate': '缓存命中率 · {range}',
-  'dash.kpi.hitRateTitle': 'Fresh {fresh}% / Stale {stale}%',
+  'dash.kpi.hitRateTitle': 'Fresh {fresh}% / Stale {stale}% / 本地 {local}%',
   'dash.kpi.fastRate': '快响 {value}%',
   'dash.kpi.totalQueries': '查询总量 · {range}',
   'dash.kpi.qpsRealtime': '实时 {value} QPS',
@@ -223,6 +223,7 @@ export const zh = {
   'routing.local.blocklist': '拦截域名 / 白名单',
   'routing.local.address': 'address= 规则数',
   'routing.local.domainServer': 'server=/domain/ 规则数',
+  'routing.local.localDomains': '仅本地解析域 (local=/.../)',
 
   // Config Editor
   'config.title': 'dnsmasq 风格配置文件',

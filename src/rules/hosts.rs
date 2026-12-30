@@ -186,15 +186,62 @@ pub fn parse_ptr_ip(ptr_domain: &str) -> Option<IpAddr> {
     None
 }
 
-/// Returns true if the IP falls in RFC1918 / loopback / link-local / ULA space (for `bogus-priv`).
+/// Returns true if the IP falls in RFC1918 / RFC6598 CGNAT / loopback / link-local / unspecified / ULA space (for `bogus-priv`).
 pub fn is_private_ip(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
         IpAddr::V6(v6) => {
             v6.is_loopback()
+                || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
+    }
+}
+
+/// Returns true if `domain` sits inside any RFC 6303 private reverse zone (`*.in-addr.arpa` / `*.ip6.arpa`),
+/// including DNS-SD subdomains such as `lb._dns-sd._udp.0.2.168.192.in-addr.arpa`.
+pub fn is_private_reverse_domain(domain: &str) -> bool {
+    let norm = normalize_domain(domain);
+    if let Some(prefix) = norm.strip_suffix(".in-addr.arpa") {
+        let rev: Vec<&str> = prefix.split('.').rev().collect();
+        match rev.first().copied() {
+            Some("10" | "127" | "0") => true,
+            Some("192") => rev.get(1).copied() == Some("168"),
+            Some("172") => rev
+                .get(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|b| (16..=31).contains(&b)),
+            Some("169") => rev.get(1).copied() == Some("254"),
+            Some("100") => rev
+                .get(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|b| (64..=127).contains(&b)),
+            _ => false,
+        }
+    } else if let Some(prefix) = norm.strip_suffix(".ip6.arpa") {
+        let rev: Vec<&str> = prefix.split('.').rev().collect();
+        if rev.first().copied() == Some("f") && matches!(rev.get(1).copied(), Some("c" | "d")) {
+            return true;
+        }
+        if rev.first().copied() == Some("f")
+            && rev.get(1).copied() == Some("e")
+            && matches!(rev.get(2).copied(), Some("8" | "9" | "a" | "b"))
+        {
+            return true;
+        }
+        rev.len() >= 32
+            && rev[0..31].iter().all(|&n| n == "0")
+            && matches!(rev[31], "0" | "1")
+    } else {
+        false
     }
 }
 
@@ -225,6 +272,23 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)))
         );
         assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
         assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        assert!(is_private_reverse_domain("lb._dns-sd._udp.0.2.168.192.in-addr.arpa"));
+        assert!(is_private_reverse_domain("10.1.168.192.in-addr.arpa"));
+        assert!(is_private_reverse_domain("1.0.10.in-addr.arpa"));
+        assert!(is_private_reverse_domain("1.0.16.172.in-addr.arpa"));
+        assert!(is_private_reverse_domain("1.0.64.100.in-addr.arpa"));
+        assert!(is_private_reverse_domain("1.0.254.169.in-addr.arpa"));
+        assert!(!is_private_reverse_domain("8.8.8.8.in-addr.arpa"));
+        assert!(!is_private_reverse_domain("1.0.32.172.in-addr.arpa"));
+        assert!(!is_private_reverse_domain("1.0.128.100.in-addr.arpa"));
+        assert!(is_private_reverse_domain("lb._dns-sd._udp.1.0.0.0.d.f.ip6.arpa"));
+        assert!(is_private_reverse_domain("1.0.0.0.8.e.f.ip6.arpa"));
+        assert!(!is_private_reverse_domain(
+            "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.0.0.2.ip6.arpa"
+        ));
     }
 }

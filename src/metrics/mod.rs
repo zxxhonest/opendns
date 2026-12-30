@@ -411,11 +411,10 @@ impl Metrics {
         let errors = self.errors.load(Ordering::Relaxed);
         let prefetch_refreshes = self.prefetch_refreshes.load(Ordering::Relaxed);
 
-        let cache_denom = fresh + stale + misses;
-        let cache_hit_rate = if cache_denom == 0 {
+        let cache_hit_rate = if total == 0 {
             0.0
         } else {
-            ((fresh + stale) as f64 / cache_denom as f64) * 100.0
+            ((fresh + stale + local) as f64 / total as f64) * 100.0
         };
         let overall_fast_rate = if total == 0 {
             0.0
@@ -601,11 +600,10 @@ impl Metrics {
         }
 
         let cache_hits = fresh_hits + stale_hits;
-        let cache_denom = cache_hits + upstream;
-        let cache_hit_rate = if cache_denom == 0 {
+        let cache_hit_rate = if total == 0 {
             0.0
         } else {
-            (cache_hits as f64 / cache_denom as f64) * 100.0
+            ((cache_hits + local_hits) as f64 / total as f64) * 100.0
         };
         let overall_fast_rate = if total == 0 {
             0.0
@@ -882,6 +880,7 @@ mod tests {
         assert_eq!(ov.timeouts, 1);
         assert_eq!(ov.errors, 1);
         assert_eq!(ov.prefetch_refreshes, 1);
+        assert!((ov.cache_hit_rate - (3.0 / 7.0 * 100.0)).abs() < 0.01);
         assert!(ov.p50_latency_ms <= ov.p90_latency_ms && ov.p90_latency_ms <= ov.p99_latency_ms);
         assert!(ov.p99_latency_ms >= 5.0);
 
@@ -1022,6 +1021,7 @@ mod tests {
         assert_eq!(r30.summary.total, 14);
         assert_eq!(r30.summary.errors, 1);
         assert_eq!(r30.summary.prefetch_refreshes, 4);
+        assert!((r30.summary.cache_hit_rate - (11.0 / 14.0 * 100.0)).abs() < 0.01);
 
         let r1h = m.timeseries_range_at("1h", now);
         assert_eq!(r1h.buckets.len(), 30);

@@ -8,7 +8,7 @@ use crate::cache::{CacheLookup, OptimisticCache, SingleFlightRole};
 use crate::config::{AddressAction, Config, ForwardTarget};
 use crate::metrics::{Metrics, QueryStatus};
 use crate::rules::domain_trie::normalize_domain;
-use crate::rules::hosts::{is_private_ip, parse_ptr_ip};
+use crate::rules::hosts::is_private_reverse_domain;
 use crate::rules::{RuleDecision, RuleEngine};
 use crate::upstream::UpstreamPool;
 use arc_swap::ArcSwap;
@@ -250,35 +250,49 @@ impl AppState {
                     ),
                 }
             }
+            RuleDecision::LocalOnly { rule } => match build_nxdomain_response(&req) {
+                Ok(wire) => (
+                    wire,
+                    QueryStatus::Local,
+                    rule,
+                    None,
+                    "NXDOMAIN".into(),
+                    local_ttl,
+                ),
+                Err(_) => (
+                    build_servfail_response(&req).ok()?,
+                    QueryStatus::Error,
+                    rule,
+                    None,
+                    "SERVFAIL".into(),
+                    0,
+                ),
+            },
             RuleDecision::Forward {
                 target,
                 route_tag,
                 rule,
             } => {
-                // Handle bogus-priv if no local PTR matched
-                if is_ptr && rt.config.bogus_priv {
-                    if let Some(ip) = parse_ptr_ip(&domain) {
-                        if is_private_ip(&ip) {
-                            let wire = build_nxdomain_response(&req).ok()?;
-                            let lat_us = started.elapsed().as_micros() as u64;
-                            self.metrics.record_query(
-                                client_ip,
-                                domain,
-                                qtype_name,
-                                QueryStatus::Local,
-                                "bogus-priv".into(),
-                                None,
-                                "NXDOMAIN".into(),
-                                lat_us,
-                                local_ttl,
-                            );
-                            return Some(if is_tcp {
-                                wire
-                            } else {
-                                truncate_for_udp_if_needed(wire, max_udp)
-                            });
-                        }
-                    }
+                // Handle bogus-priv for all QTypes & subdomains under RFC 6303 private reverse zones
+                if rt.config.bogus_priv && rule == "default" && is_private_reverse_domain(&domain) {
+                    let wire = build_nxdomain_response(&req).ok()?;
+                    let lat_us = started.elapsed().as_micros() as u64;
+                    self.metrics.record_query(
+                        client_ip,
+                        domain,
+                        qtype_name,
+                        QueryStatus::Local,
+                        "bogus-priv".into(),
+                        None,
+                        "NXDOMAIN".into(),
+                        lat_us,
+                        local_ttl,
+                    );
+                    return Some(if is_tcp {
+                        wire
+                    } else {
+                        truncate_for_udp_if_needed(wire, max_udp)
+                    });
                 }
 
                 let key = CacheKey::new(&domain, qtype_u16, qclass_u16);
@@ -646,11 +660,43 @@ impl AppState {
                 latency_ms: started.elapsed().as_secs_f64() * 1000.0,
                 error: None,
             },
+            RuleDecision::LocalOnly { rule } => TestQueryResult {
+                domain: norm_domain,
+                qtype: qtype.to_string(),
+                decision: "local_only".into(),
+                rule,
+                route_tag: "local".into(),
+                cache_state: "bypass".into(),
+                upstream: None,
+                answers: "NXDOMAIN".into(),
+                ttl: rt.config.local_ttl,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                error: None,
+            },
             RuleDecision::Forward {
                 target,
                 route_tag,
                 rule,
             } => {
+                if rt.config.bogus_priv
+                    && rule == "default"
+                    && is_private_reverse_domain(&norm_domain)
+                {
+                    return TestQueryResult {
+                        domain: norm_domain,
+                        qtype: qtype.to_string(),
+                        decision: "local_only".into(),
+                        rule: "bogus-priv".into(),
+                        route_tag: "local".into(),
+                        cache_state: "bypass".into(),
+                        upstream: None,
+                        answers: "NXDOMAIN".into(),
+                        ttl: rt.config.local_ttl,
+                        latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        error: None,
+                    };
+                }
+
                 let cache_state = match self.cache.lookup(&key, &route_tag, &rt.config.cache) {
                     CacheLookup::Fresh {
                         entry,

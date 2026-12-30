@@ -256,12 +256,27 @@ fn parse_into(
             }
 
             // Upstreams & domain routing
+            "local" => {
+                if let Some(v) = require_val(errors) {
+                    match parse_local_domains(&v) {
+                        Ok(domains) => cfg.local_domains.extend(domains),
+                        Err(msg) => push_err(errors, line_no, msg),
+                    }
+                }
+            }
             "server" => {
                 if let Some(v) = require_val(errors) {
                     if v.starts_with('/') {
-                        match parse_domain_server(&v) {
-                            Ok(rule) => cfg.domain_servers.push(rule),
-                            Err(msg) => push_err(errors, line_no, msg),
+                        if v.ends_with('/') && !v.contains("://") {
+                            match parse_local_domains(&v) {
+                                Ok(domains) => cfg.local_domains.extend(domains),
+                                Err(msg) => push_err(errors, line_no, msg),
+                            }
+                        } else {
+                            match parse_domain_server_rules(&v) {
+                                Ok(rules) => cfg.domain_servers.extend(rules),
+                                Err(msg) => push_err(errors, line_no, msg),
+                            }
                         }
                     } else if let Some((addr_part, group_part)) = split_server_group_suffix(&v) {
                         cfg.upstream_groups
@@ -1243,14 +1258,42 @@ fn parse_address_rule(v: &str) -> Result<AddressRule, String> {
     Ok(AddressRule { target, action })
 }
 
-fn parse_domain_server(v: &str) -> Result<DomainServerRule, String> {
+fn parse_local_domains(v: &str) -> Result<Vec<String>, String> {
+    if !v.starts_with('/') || !v.ends_with('/') || v.len() <= 2 {
+        return Err("local domain rule format: local=/domain/[domain/...]".into());
+    }
+    let inner = &v[1..v.len() - 1];
+    let domains: Vec<String> = inner
+        .split('/')
+        .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if domains.is_empty() {
+        return Err("local domain rule requires at least one domain".into());
+    }
+    Ok(domains)
+}
+
+fn parse_domain_server_rules(v: &str) -> Result<Vec<DomainServerRule>, String> {
     let rest = &v[1..];
-    let (target, upstream_str) = rest
-        .split_once('/')
-        .ok_or_else(|| "server domain rule format: server=/domain/<upstream|@group>".to_string())?;
-    let target = target.trim().trim_end_matches('.').to_ascii_lowercase();
-    let upstream_str = upstream_str.trim();
-    if target.is_empty() || upstream_str.is_empty() {
+    let (domains_part, upstream_str) = if let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let sep = prefix
+            .rfind('/')
+            .ok_or_else(|| "server domain rule format: server=/domain/<upstream|@group>".to_string())?;
+        (&rest[..sep], rest[sep + 1..].trim())
+    } else {
+        let sep = rest
+            .rfind('/')
+            .ok_or_else(|| "server domain rule format: server=/domain/<upstream|@group>".to_string())?;
+        (&rest[..sep], rest[sep + 1..].trim())
+    };
+    let targets: Vec<String> = domains_part
+        .split('/')
+        .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets.is_empty() || upstream_str.is_empty() {
         return Err("server domain rule requires both domain and target".into());
     }
     let forward = if let Some(group) = upstream_str.strip_prefix('@') {
@@ -1258,7 +1301,13 @@ fn parse_domain_server(v: &str) -> Result<DomainServerRule, String> {
     } else {
         ForwardTarget::Direct(upstream_str.to_string())
     };
-    Ok(DomainServerRule { target, forward })
+    Ok(targets
+        .into_iter()
+        .map(|target| DomainServerRule {
+            target,
+            forward: forward.clone(),
+        })
+        .collect())
 }
 
 fn parse_geosite_rule(v: &str) -> Result<GeoSiteRouteRule, String> {
@@ -1326,6 +1375,9 @@ server=tls://8.8.8.8:853#dns.google@overseas
 server=1.1.1.1#53
 server=/internal.corp/192.168.1.2
 server=/geosite:cn/@cn
+local=/lan/
+local=/.home.arpa/internal/
+server=/corp.local/
 
 address=/ads.example.com/#
 address=/nx.example.com/
@@ -1361,6 +1413,10 @@ domain=home.lan
         assert!(cfg.bogus_priv);
         assert!(cfg.domain_needed);
         assert_eq!(cfg.default_upstreams, vec!["1.1.1.1#53"]);
+        assert_eq!(
+            cfg.local_domains,
+            vec!["lan", "home.arpa", "internal", "corp.local"]
+        );
         assert_eq!(cfg.upstream_groups.get("cn").unwrap().len(), 2);
         assert_eq!(cfg.upstream_groups.get("overseas").unwrap().len(), 1);
         assert_eq!(cfg.address_rules.len(), 3);

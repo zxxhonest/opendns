@@ -333,6 +333,7 @@ pub struct Config {
     pub host_records: Vec<HostRecord>,
     pub address_rules: Vec<AddressRule>,
     pub domain_servers: Vec<DomainServerRule>,
+    pub local_domains: Vec<String>,
     pub default_upstreams: Vec<String>,
     pub upstream_groups: HashMap<String, Vec<String>>,
     pub upstream_strategy: UpstreamStrategy,
@@ -361,6 +362,7 @@ impl Default for Config {
             host_records: Vec::new(),
             address_rules: Vec::new(),
             domain_servers: Vec::new(),
+            local_domains: Vec::new(),
             default_upstreams: vec![
                 "223.5.5.5".to_string(),
                 "119.29.29.29".to_string(),

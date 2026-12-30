@@ -31,6 +31,9 @@ pub enum RuleDecision {
     Blocked {
         rule: String,
     },
+    LocalOnly {
+        rule: String,
+    },
     Forward {
         target: ForwardTarget,
         route_tag: String,
@@ -58,6 +61,8 @@ pub struct RuleSummary {
     pub geosite_route_rules: Vec<GeoSiteRouteRule>,
     pub address_rules: Vec<crate::config::AddressRule>,
     pub domain_server_rules: Vec<crate::config::DomainServerRule>,
+    #[serde(default)]
+    pub local_domains: Vec<String>,
 }
 
 pub struct RuleEngine {
@@ -67,6 +72,7 @@ pub struct RuleEngine {
     address_map: DomainSuffixMap<AddressAction>,
     geosite_address_rules: Vec<(String, AddressAction)>,
     domain_server_map: DomainSuffixMap<ForwardTarget>,
+    local_domain_map: DomainSuffixMap<()>,
     geosite_server_rules: Vec<(String, ForwardTarget)>,
     geosite_rules: Vec<GeoSiteRouteRule>,
     summary: RuleSummary,
@@ -94,6 +100,11 @@ impl RuleEngine {
             } else {
                 address_map.insert(&rule.target, rule.action.clone());
             }
+        }
+
+        let mut local_domain_map = DomainSuffixMap::new();
+        for dom in &config.local_domains {
+            local_domain_map.insert(dom, ());
         }
 
         let mut domain_server_map = DomainSuffixMap::new();
@@ -137,6 +148,7 @@ impl RuleEngine {
             geosite_route_rules: config.geosite_rules.clone(),
             address_rules: config.address_rules.clone(),
             domain_server_rules: config.domain_servers.clone(),
+            local_domains: config.local_domains.clone(),
         };
 
         Self {
@@ -146,6 +158,7 @@ impl RuleEngine {
             address_map,
             geosite_address_rules,
             domain_server_map,
+            local_domain_map,
             geosite_server_rules,
             geosite_rules: config.geosite_rules.clone(),
             summary,
@@ -200,14 +213,29 @@ impl RuleEngine {
             return RuleDecision::Blocked { rule };
         }
 
-        // 4. Explicit domain server rules
-        if let Some((matched, forward)) = self.domain_server_map.find_longest(&norm) {
-            let route_tag = route_tag_for_forward(forward);
-            return RuleDecision::Forward {
-                target: forward.clone(),
-                route_tag,
-                rule: format!("server=/{matched}"),
-            };
+        // 4. Explicit domain server / local=/.../ rules (longest suffix wins; tie favors local)
+        let srv_match = self.domain_server_map.find_longest(&norm);
+        let local_match = self.local_domain_map.find_longest(&norm);
+        match (local_match, srv_match) {
+            (Some((l_dom, ())), Some((s_dom, _))) if l_dom.len() >= s_dom.len() => {
+                return RuleDecision::LocalOnly {
+                    rule: format!("local=/{l_dom}/"),
+                };
+            }
+            (Some((l_dom, ())), None) => {
+                return RuleDecision::LocalOnly {
+                    rule: format!("local=/{l_dom}/"),
+                };
+            }
+            (_, Some((matched, forward))) => {
+                let route_tag = route_tag_for_forward(forward);
+                return RuleDecision::Forward {
+                    target: forward.clone(),
+                    route_tag,
+                    rule: format!("server=/{matched}"),
+                };
+            }
+            (None, None) => {}
         }
 
         // 5. GeoSite rules (server=/geosite:... first, then geosite-rule=...)
@@ -326,6 +354,38 @@ blocklist-file={}
         assert!(matches!(
             engine.evaluate("example.org", false),
             RuleDecision::Forward { ref route_tag, .. } if route_tag == "group:default"
+        ));
+    }
+
+    #[test]
+    fn test_local_only_domain_precedence() {
+        let dir = TempDir::new().unwrap();
+        let conf = r#"
+no-hosts
+host-record=nas.lan,192.168.1.10
+address=/override.lan/192.168.1.20
+local=/lan/
+server=1.1.1.1
+server=/sub.lan/10.0.0.53
+"#;
+        let (cfg, _) = Config::validate_str(conf, dir.path()).unwrap();
+        let engine = RuleEngine::from_config(&cfg);
+
+        assert!(matches!(
+            engine.evaluate("db._dns-sd._udp.lan", true),
+            RuleDecision::LocalOnly { ref rule } if rule == "local=/lan/"
+        ));
+        assert!(matches!(
+            engine.evaluate("nas.lan", false),
+            RuleDecision::LocalHost { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate("override.lan", false),
+            RuleDecision::AddressOverride { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate("app.sub.lan", false),
+            RuleDecision::Forward { ref route_tag, .. } if route_tag == "direct:10.0.0.53"
         ));
     }
 }

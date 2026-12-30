@@ -199,6 +199,7 @@ export interface RuleSummary {
   geosite_route_rules: { tag: string; action: { type: string; value?: unknown } }[];
   address_rules: { target: string; action: { type: string; value?: unknown } }[];
   domain_server_rules: { target: string; forward: { type: string; value?: string } }[];
+  local_domains?: string[];
 }
 
 export interface TestQueryResult {

@@ -193,6 +193,7 @@ port=0
 listen-address=127.0.0.1
 no-hosts
 host-record=router.lan,192.168.1.1,300
+local=/lan/
 upstream-group=cn,127.0.0.1#{}
 upstream-group=overseas,127.0.0.1#{}
 upstream-timeout-ms=200
@@ -239,6 +240,22 @@ webui-listen=127.0.0.1:0
     assert_eq!(first_ipv4(&resp_local), Some(Ipv4Addr::new(192, 168, 1, 1)));
     let resp_tcp = send_tcp_query(dns_addr, "router.lan", RecordType::A).await;
     assert_eq!(first_ipv4(&resp_tcp), Some(Ipv4Addr::new(192, 168, 1, 1)));
+
+    // 1b. local=/lan/ stops unresolved .lan PTR queries locally without hitting upstream
+    let upstream_before = overseas_hits.load(Ordering::Relaxed);
+    let (resp_lan_ptr, _) = send_udp_query(dns_addr, "db._dns-sd._udp.lan", RecordType::PTR).await;
+    assert_eq!(resp_lan_ptr.response_code(), ResponseCode::NXDomain);
+    assert_eq!(overseas_hits.load(Ordering::Relaxed), upstream_before);
+
+    // 1c. bogus-priv blocks ALL QTypes & DNS-SD subdomains under private reverse zones
+    let (resp_bp_a, _) =
+        send_udp_query(dns_addr, "lb._dns-sd._udp.0.2.168.192.in-addr.arpa", RecordType::A).await;
+    assert_eq!(resp_bp_a.response_code(), ResponseCode::NXDomain);
+    let (resp_bp_ptr, _) =
+        send_udp_query(dns_addr, "lb._dns-sd._udp.0.2.168.192.in-addr.arpa", RecordType::PTR)
+            .await;
+    assert_eq!(resp_bp_ptr.response_code(), ResponseCode::NXDomain);
+    assert_eq!(overseas_hits.load(Ordering::Relaxed), upstream_before);
 
     // 2. Blocklist
     let (resp_blk, _) = send_udp_query(dns_addr, "sub.ads.example.com", RecordType::A).await;
@@ -346,6 +363,8 @@ webui-listen=127.0.0.1:0
     let (st_logs, body_logs) = http_get(web_addr, "/api/logs?limit=200").await;
     assert_eq!(st_logs, 200);
     assert!(body_logs.contains("stale_hit"));
+    assert!(body_logs.contains("db._dns-sd._udp.lan"));
+    assert!(body_logs.contains("local=/lan/"));
 
     let (st_up, body_up) = http_get(web_addr, "/api/upstreams").await;
     assert_eq!(st_up, 200);
@@ -360,6 +379,16 @@ webui-listen=127.0.0.1:0
             .await;
     assert_eq!(st_test, 200);
     assert!(body_test.contains("group:cn"));
+
+    let (st_bp_test, body_bp_test) = http_post_json(
+        web_addr,
+        "/api/test-query",
+        r#"{"domain":"lb._dns-sd._udp.0.2.168.192.in-addr.arpa","qtype":"A"}"#,
+    )
+    .await;
+    assert_eq!(st_bp_test, 200);
+    assert!(body_bp_test.contains("\"bogus-priv\""));
+    assert!(body_bp_test.contains("\"local_only\""));
 
     let (st_dhcp, body_dhcp) = http_get(web_addr, "/api/dhcp/status").await;
     assert_eq!(st_dhcp, 200);
